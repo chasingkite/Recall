@@ -131,12 +131,16 @@ Key tables:
 
 ```
 StudyMaterials/
-├── Math_Ch2_TestPrep/     — 6 worksheets with SVG visuals (Day 1-3 + older practice)
-├── PSAT_Practice/         — PSAT math speed drills (pattern recognition)
 ├── CardDecks/             — 13 CSV card decks (math, english, PSAT, PE, spanish)
-├── IM2/                   — Integrated Math 2 textbook chapter PDFs
+├── Worksheets/            — generated print-ready worksheets (scripts/generate-*.mjs write here)
+├── IM2/                   — Integrated Math 2: chapter PDFs, Class Canvas/ (teacher files), Math_Ch2_TestPrep/
 ├── PE9/                   — PE chapter answer docs
-└── (textbooks)            — Algebra, Geometry, Biology, Spanish, SAT/PSAT
+├── Math/                  — Algebra 1/2, Geometry, Integrated Math textbooks + IXL_Lessons/
+├── English/               — Of Mice and Men worksheets + CliffsNotes, vocab and SAT-writing books
+├── Science/               — Biology and Chemistry books
+├── Spanish/               — Spanish books
+├── History/               — World History
+└── Test Prep/             — SAT/PSAT/AP books + PSAT_Practice/
 ```
 
 ## Architecture Notes
@@ -146,7 +150,8 @@ StudyMaterials/
 - **Admin vs Student views**: Role-based. Admin sees AdminDashboard + AdminTab + StudyTab + ProgressTab. Students see DashboardTab + StudyTab + ProgressTab + RewardsTab.
 - **Study flow**: Start → card quiz (6 answer types incl. explain-back) → FSRS update → wrong card re-queue → done screen with gap analysis. Study sheet loads in background, available via collapsible "Notes" button during quiz.
 - **Smart sessions**: FSRS-aware card selection. For Canvas-linked users, prioritized by upcoming assignments with Claude topic matching (cached daily). Grade-weighted: subjects with lower grades (gap from 93% A threshold) get more cards per session. For non-Canvas users, pure FSRS scheduling with subject balancing.
-- **Study steering (Focus picker + Test Mode + deck-starring)**: StudyTab start screen has a Focus picker (subject + topic) and a size choice — Quick (5) / Full (20) / Test Mode (30, or 40 with a topic focus). A focused session skips subject-diversity balancing and drills only the chosen subject/topic. Admins star decks per student in AdminDashboard (`deck_priorities`); starred-deck cards are ordered first in that student's sessions. Selection logic is the pure, unit-tested `app/lib/session-builder.ts`. Replaced the old temporary profile-subjects hack.
+- **Study materials first / test-aware sessions**: cards are ranked (`rankStudyCards` in `session-builder.ts`): Canvas-matched topics, then starred (study) decks with due and never-seen cards mixed together, then the rest. A subject with a test/exam/quiz due within ~7 days (from the Canvas cache, or parent-entered via `node scripts/set-upcoming-tests.mjs --add "subject|name|YYYY-MM-DD" --apply`, stored in `canvas_cache` as `tests_<userId>`) gets extra slots (`allocateSubjectSlots`). The card fetch pages through all rows (`fetchAllRows`) because one query returns at most 1000 rows — without paging the newest decks silently never reach the student.
+- **Study steering (Focus picker + Test Mode + deck-starring)**: StudyTab start screen has a Focus picker (subject + topic) and a size choice — Quick (5) / Full (20, the default) / Test Mode (30, or 40 with a topic focus). A focused session skips subject-diversity balancing and drills only the chosen subject/topic. Admins star decks per student in AdminDashboard (`deck_priorities`); starred-deck cards are ordered first in that student's sessions. Selection logic is the pure, unit-tested `app/lib/session-builder.ts`. Replaced the old temporary profile-subjects hack.
 - **Daily goal / streak**: goal is met at 20 cards **reviewed** (not correct) — `daily-progress` uses `cards_reviewed >= 20`. Change was forward-only (no backfill of historical `goal_met`).
 - **Dashboard (student)**: iOS-native style (white cards on #f2f2f7 bg, shadow-only, no borders). Shows: needs attention (overdue), upcoming tests (auto-detect + manual add), due this week, grades (3-col grid), daily goal. All assignments have "Done" button to dismiss (persisted in canvas_cache). Overdue capped at 14 days.
 - **Answer checking**: Fuzzy matching — strips filler words (the, a, an, is...), word-order tolerance (80% word overlap), Levenshtein ≤2 after stripping.

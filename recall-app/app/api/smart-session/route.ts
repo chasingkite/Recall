@@ -1,6 +1,16 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
-import { getSessionSize, selectFocusCards, orderByStarred, restrictToStarredDecks } from "../../lib/session-builder";
+import {
+  getSessionSize,
+  selectFocusCards,
+  orderByStarred,
+  restrictToStarredDecks,
+  courseSubject,
+  testUrgencyBySubject,
+  allocateSubjectSlots,
+  rankStudyCards,
+} from "../../lib/session-builder";
+import { fetchAllRows } from "../../lib/fetch-all";
 
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY || "";
 
@@ -39,19 +49,13 @@ export async function GET(request: Request) {
 
   const now = new Date();
   const weekFromNow = new Date(now.getTime() + 7 * 86400000);
-  const upcomingAssignments: { name: string; dueAt: string; courseName: string }[] = [];
+  const upcomingAssignments: { name: string; dueAt: string; courseName: string; subject?: string }[] = [];
   const courseGrades: Record<string, number> = {};
 
   if (cache?.data) {
     for (const course of cache.data as any[]) {
       if (course.score != null) {
-        const name = (course.name || "").toLowerCase();
-        const mapped = name.includes("math") ? "math"
-          : name.includes("english") ? "english"
-          : name.includes("spanish") ? "spanish"
-          : name.includes("bio") ? "biology"
-          : name.includes("pe") || name.includes("physical") ? "pe"
-          : null;
+        const mapped = courseSubject(course.name || "");
         if (mapped) courseGrades[mapped] = course.score;
       }
       for (const a of course.assignments || []) {
@@ -65,16 +69,39 @@ export async function GET(request: Request) {
     }
   }
 
-  // 2. Get cards — filtered by user's subjects when subject=all
-  let cardQuery;
-  if (subject !== "all") {
-    cardQuery = supabase.from("cards").select("id, front, back, topic, answer_type, choices, deck_id, decks!inner(subject)").eq("decks.subject", subject).order("created_at");
-  } else if (userSubjects.length > 0) {
-    cardQuery = supabase.from("cards").select("id, front, back, topic, answer_type, choices, deck_id, decks!inner(subject)").in("decks.subject", userSubjects).order("created_at");
-  } else {
-    cardQuery = supabase.from("cards").select("id, front, back, topic, answer_type, choices, deck_id, decks(subject)").order("created_at");
+  // 1b. Parent-entered upcoming tests (so test-aware prioritization works even when the Canvas cache is empty or
+  // stale). Stored as a canvas_cache row keyed tests_<userId>: { tests: [{ subject, name, dueAt }] }.
+  if (userId) {
+    try {
+      const { data: manual } = await supabase.from("canvas_cache").select("data").eq("student_id", `tests_${userId}`).maybeSingle();
+      for (const t of (manual?.data as any)?.tests || []) {
+        const due = t?.dueAt ? new Date(t.dueAt) : null;
+        if (!due || isNaN(due.getTime()) || due < now || due > weekFromNow || !t.name || !t.subject) continue;
+        upcomingAssignments.push({ name: t.name, dueAt: t.dueAt, courseName: String(t.subject), subject: String(t.subject).toLowerCase() });
+      }
+    } catch {
+      // optional data: never let it break session building
+    }
   }
-  const { data: fetchedCards } = await cardQuery;
+
+  // 2. Get cards — filtered by user's subjects when subject=all
+  // A single query returns at most 1000 rows, so page through the whole table (ordered by created_at then id so
+  // paging is stable). Without this the newest decks silently never reach the student once the library is large.
+  const buildCardQuery = () => {
+    if (subject !== "all") {
+      return supabase.from("cards").select("id, front, back, topic, answer_type, choices, deck_id, decks!inner(subject)").eq("decks.subject", subject).order("created_at").order("id");
+    }
+    if (userSubjects.length > 0) {
+      return supabase.from("cards").select("id, front, back, topic, answer_type, choices, deck_id, decks!inner(subject)").in("decks.subject", userSubjects).order("created_at").order("id");
+    }
+    return supabase.from("cards").select("id, front, back, topic, answer_type, choices, deck_id, decks(subject)").order("created_at").order("id");
+  };
+  let fetchedCards: any[] = [];
+  try {
+    fetchedCards = await fetchAllRows<any>((from, to) => buildCardQuery().range(from, to));
+  } catch {
+    fetchedCards = [];
+  }
   if (!fetchedCards || fetchedCards.length === 0) {
     return NextResponse.json({ cards: [], assignments: [], matchedTopics: [], dueCount: 0, unseenCount: 0, totalDue: 0 });
   }
@@ -234,105 +261,53 @@ Only include topics that directly relate to the assignments. If no topics match,
     });
   }
 
-  // 5. Build session — guarantee subject diversity
-  const priorityDue: any[] = [];
-  const normalDue: any[] = [];
-  const priorityUnseen: any[] = [];
-  const normalUnseen: any[] = [];
-
-  for (const card of dueCards) {
-    if (matchedTopics.includes((card as any).topic)) {
-      priorityDue.push(card);
-    } else {
-      normalDue.push(card);
-    }
-  }
-
-  for (const card of unseenCards) {
-    if (matchedTopics.includes((card as any).topic)) {
-      priorityUnseen.push(card);
-    } else {
-      normalUnseen.push(card);
-    }
-  }
-
-  priorityDue.sort(() => Math.random() - 0.5);
-  normalDue.sort(() => Math.random() - 0.5);
-  priorityUnseen.sort(() => Math.random() - 0.5);
-  normalUnseen.sort(() => Math.random() - 0.5);
-
+  // 5. Build session — study materials first, test-aware, with subject diversity
   const sessionSize = getSessionSize(mode, hasFocus);
+  const allAvailable = [...dueCards, ...unseenCards, ...notDueCards];
 
-  // Reserve slots for each subject — weighted by grade gap (lower grade = more cards)
-  const allSubjects = [...new Set(cards.map((c: any) => c.decks?.subject).filter(Boolean))];
-  const A_THRESHOLD = 93;
-  const subjectWeights: Record<string, number> = {};
-  let totalWeight = 0;
-  for (const subj of allSubjects) {
-    const grade = courseGrades[subj];
-    const gap = grade != null ? Math.max(0, A_THRESHOLD - grade) : 5;
-    const weight = Math.max(1, gap);
-    subjectWeights[subj] = weight;
-    totalWeight += weight;
-  }
+  // Rank every card: Canvas-matched topics first, then starred (study-material) decks, and within those
+  // due cards, then new (never seen) cards, then cards scheduled for later. Ties are random.
+  const ranked = rankStudyCards(allAvailable, { starredDeckIds, reviewMap, nowIso: nowStr, matchedTopics });
 
-  const reservedTotal = Math.min(Math.floor(sessionSize * 0.6), sessionSize - 2);
-  const subjectSlots: Record<string, number> = {};
-  for (const subj of allSubjects) {
-    subjectSlots[subj] = Math.max(1, Math.round((subjectWeights[subj] / totalWeight) * reservedTotal));
-  }
+  // Subjects with a test / exam / quiz coming up get more weight and a bigger share of the session.
+  const urgency = testUrgencyBySubject(upcomingAssignments, now);
+  const allSubjects = [...new Set(cards.map((c: any) => c.decks?.subject).filter(Boolean))] as string[];
+  const subjectSlots = allocateSubjectSlots(allSubjects, courseGrades, urgency, sessionSize);
   const prioritySlots = sessionSize - Object.values(subjectSlots).reduce((a, b) => a + b, 0);
 
   const sessionCards: any[] = [];
   const usedIds = new Set<string>();
 
-  // Fill priority slots (Canvas-matched topics first)
-  const pools = [priorityDue, normalDue, priorityUnseen, normalUnseen];
-  for (const pool of pools) {
-    for (const card of pool) {
-      if (sessionCards.length >= prioritySlots) break;
-      if (!usedIds.has((card as any).id)) {
-        sessionCards.push(card);
-        usedIds.add((card as any).id);
-      }
-    }
+  // Priority slots: subjects with an upcoming test first, then everything else, always in ranked order
+  const urgentFirst = [
+    ...ranked.filter((c: any) => (urgency[c.decks?.subject] ?? 1) > 1),
+    ...ranked.filter((c: any) => (urgency[c.decks?.subject] ?? 1) <= 1),
+  ];
+  for (const card of urgentFirst) {
     if (sessionCards.length >= prioritySlots) break;
+    sessionCards.push(card);
+    usedIds.add(card.id);
   }
 
-  // Fill reserved slots — weighted by grade, lowest grades get more cards
-  const sessionSubjects = new Set(sessionCards.map((c: any) => c.decks?.subject));
-  const allAvailable = [...dueCards, ...unseenCards, ...notDueCards];
-
-  // Sort subjects by weight descending (lowest grade first)
-  const sortedSubjects = allSubjects.sort((a, b) => subjectWeights[b] - subjectWeights[a]);
-
+  // Reserved slots per subject — the neediest subjects (grade gap x test urgency) first, each taking its best-ranked cards
+  const sortedSubjects = [...allSubjects].sort((a, b) => subjectSlots[b] - subjectSlots[a]);
   for (const subj of sortedSubjects) {
     const existingCount = sessionCards.filter((c: any) => c.decks?.subject === subj).length;
     const needed = (subjectSlots[subj] || 1) - existingCount;
     if (needed <= 0) continue;
-
-    const subjectPool = orderByStarred(
-      allAvailable
-        .filter((c: any) => c.decks?.subject === subj && !usedIds.has(c.id))
-        .sort(() => Math.random() - 0.5),
-      starredDeckIds
-    );
-    const toAdd = Math.min(needed, subjectPool.length);
-    for (let i = 0; i < toAdd && sessionCards.length < sessionSize; i++) {
+    const subjectPool = ranked.filter((c: any) => c.decks?.subject === subj && !usedIds.has(c.id));
+    for (let i = 0; i < Math.min(needed, subjectPool.length) && sessionCards.length < sessionSize; i++) {
       sessionCards.push(subjectPool[i]);
       usedIds.add(subjectPool[i].id);
     }
   }
 
-  // Fill any remaining slots
-  if (sessionCards.length < sessionSize) {
-    const remaining = allAvailable
-      .filter((c: any) => !usedIds.has(c.id))
-      .sort(() => Math.random() - 0.5);
-    for (const card of remaining) {
-      if (sessionCards.length >= sessionSize) break;
+  // Fill any remaining slots in ranked order
+  for (const card of ranked) {
+    if (sessionCards.length >= sessionSize) break;
+    if (!usedIds.has(card.id)) {
       sessionCards.push(card);
-      usedIds.add((card as any).id);
+      usedIds.add(card.id);
     }
   }
 

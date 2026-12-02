@@ -22,8 +22,14 @@ import {
   selectFocusCards,
   orderByStarred,
   restrictToStarredDecks,
+  courseSubject,
+  testUrgencyBySubject,
+  allocateSubjectSlots,
+  rankStudyCards,
   type BuilderCard,
 } from "./app/lib/session-builder.ts";
+
+import { fetchAllRows } from "./app/lib/fetch-all.ts";
 
 let passed = 0;
 let failed = 0;
@@ -428,6 +434,91 @@ function testSessionBuilder() {
   assert(restrictToStarredDecks(noDecks, new Set(["omam"]), new Set(["english"])).length === 1, "cards without a subject are never dropped");
 }
 
+// ==================== Test-aware session building + paging ====================
+async function testStudyFirst() {
+  console.log("\n📚 Study materials first / test-aware sessions / paging");
+
+  // courseSubject
+  assert(courseSubject("Biology-Daniels") === "biology", "courseSubject maps Biology");
+  assert(courseSubject("Int Math 2-Leung") === "math", "courseSubject maps Int Math 2");
+  assert(courseSubject("Spanish 1-Fawson") === "spanish", "courseSubject maps Spanish");
+  assert(courseSubject("5 THEATRE 1 26/27") === null, "courseSubject returns null for Theatre");
+
+  // testUrgencyBySubject
+  const now = new Date("2026-12-01T20:00:00Z");
+  const inDays = (d: number) => new Date(now.getTime() + d * 86400000).toISOString();
+  const u = testUrgencyBySubject(
+    [
+      { name: "Unit #3 Exam", dueAt: inDays(1), courseName: "Biology-Daniels" },
+      { name: "Cycle 3 Basic Probability Quiz", dueAt: inDays(3), courseName: "Int Math 2-Leung" },
+      { name: "Chapter 4 Test", dueAt: inDays(6), courseName: "English 1-Wakefield" },
+      { name: "IXL Week 17", dueAt: inDays(1), courseName: "Int Math 2-Leung" },
+      { name: "Unit Exam", dueAt: inDays(-3), courseName: "Spanish 1-Fawson" },
+    ],
+    now
+  );
+  assert(u.biology === 4, "test due in 1 day => urgency 4");
+  assert(u.math === 3, "quiz due in 3 days => urgency 3 (non-test IXL ignored)");
+  assert(u.english === 2, "test due in 6 days => urgency 2");
+  assert(u.spanish === undefined, "past test is ignored");
+
+  // allocateSubjectSlots
+  const base = allocateSubjectSlots(["biology", "math"], { biology: 86, math: 89 }, {}, 20);
+  const boosted = allocateSubjectSlots(["biology", "math"], { biology: 86, math: 89 }, { biology: 4 }, 20);
+  assert(boosted.biology > base.biology, `test urgency gives biology more slots (${base.biology} -> ${boosted.biology})`);
+  assert(boosted.biology + boosted.math <= 20, "reserved slots never exceed the session size");
+  const tiny = allocateSubjectSlots(["a", "b", "c", "d"], {}, {}, 5);
+  assert(Object.values(tiny).every((n) => n >= 1), "every subject keeps at least 1 slot");
+
+  // rankStudyCards
+  const mk = (id: string, deck: string, topic: string | null = null): BuilderCard => ({ id, topic, deck_id: deck, decks: { subject: "biology" } });
+  const cards = [
+    mk("plain-unseen", "other"),
+    mk("star-later", "star"),
+    mk("star-unseen", "star"),
+    mk("star-due", "star"),
+    mk("plain-due", "other"),
+    mk("topic-plain-later", "other", "membrane"),
+  ];
+  const reviewMap = new Map<string, { next_review_at: string }>([
+    ["star-later", { next_review_at: "2099-01-01T00:00:00Z" }],
+    ["star-due", { next_review_at: "2000-01-01T00:00:00Z" }],
+    ["plain-due", { next_review_at: "2000-01-01T00:00:00Z" }],
+    ["topic-plain-later", { next_review_at: "2099-01-01T00:00:00Z" }],
+  ]);
+  const ranked = rankStudyCards(cards, { starredDeckIds: new Set(["star"]), reviewMap, nowIso: "2026-12-02T00:00:00Z", matchedTopics: ["membrane"], rand: () => 0.5 });
+  const ids = ranked.map((c) => c.id);
+  assert(ids[0] === "topic-plain-later", "a card whose topic matches an upcoming assignment comes first", ids.join(","));
+  assert(ids.indexOf("star-later") > ids.indexOf("star-due") && ids.indexOf("star-later") > ids.indexOf("star-unseen"), "starred later cards come after starred due and new cards");
+  assert(ids.indexOf("star-later") < ids.indexOf("plain-due"), "starred study-material cards outrank non-starred due cards");
+  assert(ids.indexOf("plain-due") < ids.indexOf("plain-unseen"), "non-starred: due before new");
+
+  // a new starred deck is not starved by a big due backlog in another starred deck
+  const backlog: BuilderCard[] = Array.from({ length: 30 }, (_, i) => ({ id: `old-${i}`, topic: null, deck_id: "oldstar", decks: { subject: "biology" } }));
+  const fresh: BuilderCard[] = Array.from({ length: 10 }, (_, i) => ({ id: `new-${i}`, topic: null, deck_id: "newstar", decks: { subject: "biology" } }));
+  const dueMap = new Map<string, { next_review_at: string }>(backlog.map((c) => [c.id, { next_review_at: "2000-01-01T00:00:00Z" }]));
+  let newInTop10 = 0;
+  for (let t = 0; t < 200; t++) {
+    const top = rankStudyCards([...backlog, ...fresh], { starredDeckIds: new Set(["oldstar", "newstar"]), reviewMap: dueMap, nowIso: "2026-12-02T00:00:00Z" }).slice(0, 10);
+    newInTop10 += top.filter((c) => c.id.startsWith("new-")).length;
+  }
+  assert(newInTop10 / 200 >= 1.5, `new starred cards mix into the top 10 despite an older due backlog (avg ${(newInTop10 / 200).toFixed(1)} of 10)`);
+
+  // fetchAllRows: pages past a 1000-row cap
+  const rows = Array.from({ length: 2300 }, (_, i) => ({ id: i }));
+  let calls = 0;
+  const page = async (from: number, to: number) => { calls++; return { data: rows.slice(from, to + 1), error: null }; };
+  const all = await fetchAllRows(page, 1000);
+  assert(all.length === 2300, "fetchAllRows returns every row across pages", `got ${all.length}`);
+  assert(all[2299].id === 2299 && new Set(all.map((r) => r.id)).size === 2300, "no rows skipped or duplicated");
+  assert(calls === 3, `uses 3 requests for 2300 rows (${calls})`);
+  const exact = await fetchAllRows(async (from, to) => ({ data: rows.slice(0, 1000).slice(from, to + 1), error: null }), 1000);
+  assert(exact.length === 1000, "a full last page stops once an empty page comes back");
+  let threw = false;
+  try { await fetchAllRows(async () => ({ data: null, error: { message: "boom" } })); } catch { threw = true; }
+  assert(threw, "fetchAllRows throws on a query error");
+}
+
 // ==================== MAIN ====================
 console.log("🧪 Recall — Pure Logic Unit Tests");
 console.log("==========================================");
@@ -442,6 +533,7 @@ testDailyProgressAccumulation();
 testSessionSaveGuard();
 testSessionAnswerTracking();
 testSessionBuilder();
+await testStudyFirst();
 
 console.log("\n==========================================");
 console.log(`Results: ${passed} passed, ${failed} failed out of ${passed + failed}`);

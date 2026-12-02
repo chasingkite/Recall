@@ -124,7 +124,7 @@ export default function StudyTab() {
   const [userId, setUserId] = useState<string | null>(null);
 
   // Study focus + session size (Focus picker)
-  const [sessionMode, setSessionMode] = useState<"quick5" | "full" | "test">("quick5");
+  const [sessionMode, setSessionMode] = useState<"quick5" | "full" | "test">("full");
   const [focusSubject, setFocusSubject] = useState<string>("all");
   const [focusTopic, setFocusTopic] = useState<string>("");
   const [profileSubjects, setProfileSubjects] = useState<string[]>([]);
@@ -192,7 +192,7 @@ export default function StudyTab() {
         ? fetch(`/api/daily-progress?userId=${user.id}`).then(r => r.json()).catch(() => null)
         : Promise.resolve(null);
 
-      const cardsPromise = fetchSessionCards(user?.id || "", "quick5", "all", "");
+      const cardsPromise = fetchSessionCards(user?.id || "", "full", "all", "");
 
       // Update daily progress as soon as it arrives
       const progress = await progressPromise;
@@ -208,7 +208,7 @@ export default function StudyTab() {
         const { data: dbCards } = await supabase.from("cards").select("*, decks(subject)").limit(50);
         if (dbCards && dbCards.length > 0) {
           const all = (dbCards as unknown as DBCard[]).map(dbCardToStudyCard);
-          const session = all.sort(() => Math.random() - 0.5).slice(0, 5);
+          const session = all.sort(() => Math.random() - 0.5).slice(0, 20);
           setCards(assignVariety(session, all));
           setTotalCards(dbCards.length);
         }
@@ -219,7 +219,7 @@ export default function StudyTab() {
         const { data: dbCards } = await supabase.from("cards").select("*, decks(subject)").limit(50);
         if (dbCards && dbCards.length > 0) {
           const all = (dbCards as unknown as DBCard[]).map(dbCardToStudyCard);
-          const session = all.sort(() => Math.random() - 0.5).slice(0, 5);
+          const session = all.sort(() => Math.random() - 0.5).slice(0, 20);
           setCards(assignVariety(session, all));
           setTotalCards(dbCards.length);
         }
